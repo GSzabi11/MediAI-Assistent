@@ -695,10 +695,35 @@ def _medication(item: dict, quote: str, line: str, text: str, warnings: list[str
             "dose": None if dose is None else str(dose), "doseUnit": unit, "route": route}
 
 
+# Bőrteszt (prick, intracutan) eredménye az anyag után: "0/0", "3/5 mm", "neg", "poz".
+_TEST_RESULT = re.compile(
+    r"(\d+(?:[.,]\d+)?)\s*(?:mm\s*)?/\s*(\d+(?:[.,]\d+)?)|\b(neg(?:at[ií]v)?|poz(?:it[ií]v)?|pos(?:itive)?)\b",
+    re.IGNORECASE)
+
+
+def _negative_test_result(quoted: str, substance: str | None) -> bool:
+    """Az idézetben az anyag után (ugyanabban a sorban, 40 karakteren belül) álló első
+    teszteredmény negatív-e: 0/0 (beszűrődés/pír mm) vagy "neg". Ha nincs ilyen eredmény
+    (pl. "Penicillin allergia"), False — a valódi allergia-elemekhez nem nyúlunk."""
+    if not substance:
+        return False
+    span = find_span(quoted, substance)
+    if span is None:
+        return False
+    after = quoted[span[1]:span[1] + 40].split("\n", 1)[0]
+    m = _TEST_RESULT.search(after)
+    if m is None:
+        return False
+    if m.group(3):
+        return m.group(3).lower().startswith("neg")
+    return _num(m.group(1)) == 0 and _num(m.group(2)) == 0
+
+
 def ambulance_statements(data: dict, text: str, warnings: list[str]) -> list[dict]:
     items = data.get("adatok") or []
     statements: list[dict] = []
     seen: set[tuple] = set()
+    negative_tests = 0
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -726,6 +751,11 @@ def ambulance_statements(data: dict, text: str, warnings: list[str]) -> list[dic
         medication = (_medication(item, quoted, line, text, warnings)
                       if category in _MEDICATION_CATEGORIES else None)
         allergy = None
+        if category == "ALLERGIA" and _negative_test_result(quoted, _clean(item.get("allergen"), 255)):
+            # Negatív bőrteszt-eredmény ("Tej keverék: 0/0", "Nyír: neg") nem allergia, hanem
+            # vizsgálati eredmény: a 4B modell a prick-teszt minden sorát ALLERGIA-nak vette.
+            category = "VIZSGALAT"
+            negative_tests += 1
         if category == "ALLERGIA":
             substance = _clean(item.get("allergen"), 255)
             if substance and contains_phrase(quoted, substance):
@@ -748,4 +778,7 @@ def ambulance_statements(data: dict, text: str, warnings: list[str]) -> list[dic
             "medication": medication,
             "allergy": allergy,
         })
+    if negative_tests:
+        warnings.append(f"{negative_tests} negatív allergiateszt-eredmény vizsgálatként került be, "
+                        f"nem allergiaként")
     return statements

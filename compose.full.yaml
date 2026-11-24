@@ -1,0 +1,92 @@
+# Teljes rendszer Dockerben — a compose.yaml KIEGÉSZÍTÉSE, nem helyettesítője.
+#
+#   docker compose -f compose.yaml -f compose.full.yaml up -d --build     (vagy: docker-up.cmd)
+#   docker compose -f compose.yaml -f compose.full.yaml down              (vagy: docker-down.cmd)
+#
+# Ugyanaz a compose-projekt és ugyanaz a `db` szolgáltatás, mint a compose.yaml-ban: a meglévő Postgres
+# konténer és a `db_data` kötet változatlanul marad (ezt a fájl nem módosítja). A régi, kézi út
+# (start.txt: docker compose up -d db + mvnw / python / npm a hoston) továbbra is működik — de egyszerre
+# csak az egyik fusson, mert ugyanazokat a portokat használják.
+#
+# A hoston marad: az Ollama (GPU) — a konténerek a host.docker.internal:11434-en érik el.
+# Kötetek (nem a képben): backend/data (betegdokumentumok, felvételek, hangprofilok, gyógyszer-referencia),
+# ai-service/models (Whisper, pyannote, wespeaker). Mindhárom szolgáltatás ugyanazon az úton (/app/data)
+# látja a data/-t, mert a Spring abszolút fájlutat küld a Pythonnak.
+
+x-python-env: &python-env
+  OLLAMA_URL: http://host.docker.internal:11434
+  MEDIAI_DOCUMENTS_ROOT: /app/data/documents
+  MEDIAI_VOICE_ROOT: /app/data/voice
+  # a docproc és a voice közös GPU-zárja (ai-service/gpulock.py) — közös köteten, hogy konténerek közt is hasson
+  MEDIAI_GPU_LOCK: /locks/mediai-gpu.lock
+
+services:
+  backend:
+    build: ./backend
+    env_file: .env
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/${POSTGRES_DB:-mydatabase}
+      MEDIAI_AI_SERVICE_URL: http://docproc:8001
+      MEDIAI_VOICE_SERVICE_URL: http://voice:8002
+      MEDIAI_CALLBACK_BASE_URL: http://backend:8080
+      TZ: Europe/Budapest
+    volumes:
+      - ./backend/data:/app/data
+    ports:
+      - "8080:8080"
+    depends_on:
+      - db
+    # ha a DB még nem fogad kapcsolatot, a Spring leáll — újrapróbálja
+    restart: unless-stopped
+
+  docproc:
+    build:
+      context: ./ai-service
+      dockerfile: docproc/Dockerfile
+    env_file: .env
+    environment:
+      <<: *python-env
+      DOCPROC_HOST: 0.0.0.0
+      DOCPROC_PORT: "8001"
+    volumes:
+      - ./backend/data:/app/data
+      - gpulock:/locks
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+  voice:
+    build:
+      context: ./ai-service
+      dockerfile: voice/Dockerfile
+    env_file: .env
+    environment:
+      <<: *python-env
+      VOICE_HOST: 0.0.0.0
+      VOICE_PORT: "8002"
+      MEDIAI_MODELS_DIR: /models
+    volumes:
+      - ./backend/data:/app/data
+      - ./ai-service/models:/models:ro
+      - gpulock:/locks
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "5173:80"
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+volumes:
+  gpulock:

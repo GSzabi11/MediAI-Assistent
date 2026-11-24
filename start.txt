@@ -1,3 +1,5 @@
+docker compose up -d db
+
 backend:
 cd backend
 .\mvnw spring-boot:run

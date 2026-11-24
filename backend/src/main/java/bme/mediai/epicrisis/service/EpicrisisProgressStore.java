@@ -17,7 +17,7 @@ public class EpicrisisProgressStore {
     public void put(Long epicrisisId, String message, Integer step, Integer total) {
         String m = message == null || message.isBlank() ? "Feldolgozás" : message.strip();
         progress.put(epicrisisId, new MedicalHistoryProgressStore.Progress(m.length() > 500 ? m.substring(0, 500) : m,
-                step, total, OffsetDateTime.now()));
+                step, total, null, OffsetDateTime.now()));
     }
 
     public MedicalHistoryProgressStore.Progress get(Long epicrisisId) {

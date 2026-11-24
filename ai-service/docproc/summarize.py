@@ -23,21 +23,30 @@ from textutil import fold
 SYSTEM_SUMMARY = """Magyar klinikus asszisztens vagy. Egy beteg elmúlt 6 hónapjának tényeiből részletes
 klinikai státusz-összefoglalót írsz egy orvosnak a dokumentumaiból (leletek, ambuláns lapok) és — ha
 vannak — a hangfelvételek (orvos–beteg beszélgetés, diktálás) összefoglalóiból.
+A tények IDŐRENDI ESEMÉNYEK szerint csoportosítva jönnek: egy "== dátum ==" fejléc alatt csak az akkor
+történt események állnak. Egy későbbi leletben visszaidézett korábbi esemény már a saját, korábbi
+dátumánál szerepel.
 Szabályok:
 - KIZÁRÓLAG a megadott tényeket használd. Ne találj ki diagnózist, értéket, gyógyszert.
 - Számot (értéket, dátumot) csak a tényekből idézz, pontosan; ne számolj új értéket.
-- 8–12 mondat, folyó szöveg, felsorolás nélkül, 2–4 bekezdésben (bekezdések között üres sor):
-  1. a fő panasz és a diagnózisok, mikor és hogyan jelentkeztek;
-  2. a vizsgálatok és a fontos eredményeik (pl. EKG, Holter, echo, MR), dátummal;
-  3. a hangfelvételeken elhangzottak, ha vannak;
-  4. a jelenlegi állapot, a gyógyszerek adaggal és az allergiák.
-- A KULCSVIZSGÁLATOK listájának MINDEN elemét említsd a dátumával és az eredményével. Ha egy vizsgálat
+- SZIGORÚ IDŐREND: az eseményeket a legrégebbitől a legújabbig írd le, a fejlécek sorrendjében. Minden
+  ellátás első mondata a fejléc dátumával kezdődjön, napra pontosan átvéve (pl. "2026. május 4-én").
+  Egy panaszt, vizsgálatot, eredményt CSAK a saját fejlécének dátumával írj le. Különböző dátumok
+  eseményeit ne vond össze egy mondatba, és egy későbbi ellátásnál ne ismételd meg egy korábbi vizsgálat
+  eredményét.
+- Összesen 8–18 mondat, folyó szöveg, felsorolás nélkül, 2–4 bekezdésben (bekezdések
+  között üres sor; több ellátás kerülhet egy bekezdésbe): előbb időrendben az események (panasz, ellátás,
+  vizsgálatok és eredményeik, a hangfelvételeken elhangzottak, ha vannak), egy-egy ellátásról tömören,
+  1–2 mondatban; az utolsó bekezdés a jelenlegi állapot és a diagnózisok, a gyógyszerek adaggal és az
+  allergiák.
+- A KÖTELEZŐEN EMLÍTENDŐ VIZSGÁLATOK mindegyikét említsd a dátumával és az eredményével. Ha egy vizsgálat
   előjegyzése és az eredménye is szerepel, az eredményt írd (a vizsgálat megtörtént). Az eredményt
   tömörítsd, de a TAGADÁST ("nincs", "nem igazolódott") mindig tartsd meg; a normál eredményt
   foglald össze egyben (pl. "normál üregek, regurgitáció nincs").
 - A jelenlegi gyógyszereket az "Aktív gyógyszerek" listából írd, az ott álló adaggal.
   Laborértékeket ne sorolj fel: azokat a felület külön mutatja.
-- Minden mondat új információt hozzon; ugyanazt ne ismételd.
+- Minden mondat új információt hozzon; ugyanazt ne ismételd. Válogass: panasz, vizsgálat eredménye,
+  terápia-változás; a részletes fizikális státuszt ne sorold fel.
 - Csak az összefoglaló szövegét írd, bevezetés és cím nélkül."""
 
 SYSTEM_RECOMMENDATIONS = """Magyar klinikus asszisztens vagy. Egy beteg elmúlt 6 hónapjának tényei alapján
@@ -150,6 +159,317 @@ def missing_exams(summary: str, exams: list[tuple[str, str, str | None]]) -> lis
     return out
 
 
+# --- Időrend (2026-11-24). A modell a május–októberi eseményeket összekeverte: a leletből kinyert állítás a
+# LELET dátumát kapja, de egy ambuláns lap anamnézise korábbi ellátásokat idéz ("2026.05.04 GOKVI SBO: … echo …
+# nsVT"), így a májusi echo októberi eseményként jelent meg. Ezért a modell egy dátum szerint csoportosított
+# idővonalat kap: a leletben kifejezetten dátumozott korábbi ellátás (és az azt idéző állítás) a saját dátumához
+# kerül, a korábbi bejegyzést szó szerint ismétlő későbbi állítás kimarad.
+_MONTHS = ("januar", "februar", "marcius", "aprilis", "majus", "junius", "julius", "augusztus", "szeptember",
+           "oktober", "november", "december")
+_MONTHS_HU = ("január", "február", "március", "április", "május", "június", "július", "augusztus", "szeptember",
+              "október", "november", "december")
+_NUM_DATE = re.compile(r"\b(20\d\d)\s*[.\-/]\s*(\d{1,2})\s*[.\-/]\s*(\d{1,2})\b")
+_NAMED_DATE = re.compile(r"\b(?:(20\d\d)\.?\s+)?(" + "|".join(_MONTHS) + r")[a-z]*(?:\s+(\d{1,2})\b)?")
+# ambuláns lap anamnézisében egy korábbi ellátás bejegyzése: "2026.05.04 GOKVI SBO: …"
+_DATED_ENTRY = re.compile(r"^\s*(20\d\d)\.\s?(\d{1,2})\.\s?(\d{1,2})\.?\s+(?!\d{1,2}:\d\d)[^:\n]{0,40}:")
+_SECTION_LINE = re.compile(r"^\s*[A-ZÁÉÍÓÖŐÚÜŰ][^.:\n]{0,30}:\s*$|^\s*(?:jelen panasz|gyógyszerei)\b", re.IGNORECASE)
+ENTRY_CHARS = 1200
+
+Day = tuple[int, int, int]  # (év, hónap, nap); nap = 0: csak hónap pontosságú
+
+
+def _valid(y: int, m: int, d: int) -> bool:
+    return 2000 <= y <= 2100 and 1 <= m <= 12 and 0 <= d <= 31
+
+
+def parse_day(value) -> Day | None:
+    """ISO dátum (a Spring LocalDate-je) → Day."""
+    m = re.match(r"(\d{4})-(\d{2})-(\d{2})", str(value or ""))
+    return (int(m[1]), int(m[2]), int(m[3])) if m else None
+
+
+def text_dates(text: str, default_year: int | None = None) -> list[tuple[int, Day]]:
+    """A szövegben álló dátumok (pozíció, Day) sorrendben: 2026.05.04, 2026-05-04, 2026. május (4.), és ha
+    default_year meg van adva, az évszám nélküli hónapnév (május, júliusban, …) is."""
+    folded = fold(text)  # a fold a whitespace-t összevonja: a pozíció csak a sorrendhez kell
+    out = []
+    for m in _NUM_DATE.finditer(folded):
+        day = (int(m[1]), int(m[2]), int(m[3]))
+        if _valid(*day):
+            out.append((m.start(), day))
+    taken = [(m.start(), m.end()) for m in _NUM_DATE.finditer(folded)]
+    for m in _NAMED_DATE.finditer(folded):
+        if any(a <= m.start() < b for a, b in taken):
+            continue
+        year = int(m[1]) if m[1] else default_year
+        if year is None:
+            continue
+        day = (year, _MONTHS.index(m[2]) + 1, int(m[3]) if m[3] else 0)
+        if _valid(*day):
+            out.append((m.start(), day))
+    return sorted(out)
+
+
+def _before(a: Day, b: Day) -> bool:
+    """a biztosan korábbi, mint b (hónap pontosságnál csak korábbi hónap)."""
+    if (a[0], a[1]) != (b[0], b[1]):
+        return (a[0], a[1]) < (b[0], b[1])
+    return bool(a[2] and b[2] and a[2] < b[2])
+
+
+def day_label(day: Day) -> str:
+    y, m, d = day
+    return f"{y}. {_MONTHS_HU[m - 1]} {d}." if d else f"{y}. {_MONTHS_HU[m - 1]}"
+
+
+def num_label(day: Day) -> str:
+    """A leletek írásmódja: "2026.05.04." (hónap pontosságnál "2026.05.") — a modell a számot pontosan
+    átveszi; a "2026. május 4." fejlécből "május elsején" lett."""
+    y, m, d = day
+    return f"{y}.{m:02d}.{d:02d}." if d else f"{y}.{m:02d}."
+
+
+def day_adj(day: Day) -> str:
+    """Melléknévi alak: "2026. július 7-i", "2026. májusi"."""
+    y, m, d = day
+    return f"{y}. {_MONTHS_HU[m - 1]} {d}-i" if d else f"{y}. {_MONTHS_HU[m - 1]}i"
+
+
+def _pii_line(line: str) -> bool:
+    # a "Transtelefonikus EKG" nem telefonszám
+    return bool(_PII.search(fold(line).replace("transtelefon", "")))
+
+
+_ENTRY_SENTENCE = re.compile(r"(?<=[.!?])\s*(?=[A-ZÁÉÍÓÖŐÚÜŰ])")
+_BACKREF = re.compile(r"\bezelott\b")
+_NOW = re.compile(r"\bjelenleg\b|\baktualisan\b|\bmai napon\b")
+
+
+def _stems(text: str) -> set[str]:
+    return {w[:5] for w in re.findall(r"[a-z]+", fold(text)) if len(w) >= 4}
+
+
+def _restates(sentence_stems: set[str], day: Day, others: list[tuple[Day, set[str]]]) -> bool:
+    if len(sentence_stems) < 8:
+        return False
+    return any(_before(oday, day) and len(sentence_stems & ostems) >= 0.75 * len(sentence_stems)
+               for oday, ostems in others)
+
+
+def _key(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", fold(text)).strip()
+
+
+def dated_entries(text: str, doc_day: Day) -> list[tuple[Day, str]]:
+    """Egy lelet anamnézisében a dátummal kezdődő, korábbi ellátás-bejegyzések szó szerint (a személyazonosító
+    sorok — élőláb, fejléc — nélkül), a bejegyzés dátumával; a lelet napján vagy később kezdődő nem kell."""
+    lines = text.splitlines()
+    out = []
+    i = 0
+    while i < len(lines):
+        m = _DATED_ENTRY.match(lines[i])
+        day = (int(m[1]), int(m[2]), int(m[3])) if m else None
+        if not day or not _valid(*day) or not _before(day, doc_day):
+            i += 1
+            continue
+        body = [lines[i].strip()]
+        i += 1
+        while i < len(lines) and not _DATED_ENTRY.match(lines[i]):
+            line = lines[i].strip()
+            if not line:
+                # üres sor: a bejegyzés vége — kivéve a laptörést (élőláb jön, vagy a mondat félbemaradt)
+                nxt = next((l for l in lines[i + 1:] if l.strip()), "")
+                if not _pii_line(nxt) and body[-1].endswith((".", ")")):
+                    break
+                i += 1
+                continue
+            if _SECTION_LINE.match(line):
+                break
+            if not _pii_line(line):
+                body.append(line)
+            i += 1
+        out.append((day, " ".join(" ".join(body).split())))
+    return out
+
+
+def timeline(facts: dict) -> "OrderedDict[Day, dict]":
+    """Az összefoglaló idővonala: dátum → {"docs": [lelet-típusok], "items": [(címke, szöveg)]}, időrendben.
+    Elemek: a leletek kinyert állításai (a szövegükben álló korábbi dátumnál, ha van), a leletek anamnézisében
+    dátumozott korábbi ellátások, a kulcsvizsgálatok és a hangfelvételek összefoglalói."""
+    kinds = {"LAB": "laborlelet", "AMBULANCE": "ambuláns lap", "IMAGING": "képalkotó"}
+    events: dict[Day, dict] = {}
+
+    def slot(day: Day) -> dict:
+        return events.setdefault(day, {"docs": [], "items": []})
+
+    entries: list[tuple[Day, str, str]] = []  # (nap, címke, szöveg) — a korábbi ellátások
+    for d in facts.get("documents") or []:
+        day = parse_day(d.get("date"))
+        if not day:
+            continue
+        slot(day)["docs"].append(kinds.get(d.get("type"), d.get("type")))
+        for eday, text in dated_entries(d.get("text") or "", day):
+            entries.append((eday, f"Korábbi ellátás (a {day_adj(day)} {kinds.get(d.get('type'), 'lelet')} "
+                                  f"anamnéziséből)", text))
+
+    statements = []
+    for s in facts.get("statements") or []:
+        doc_day = parse_day(s.get("date"))
+        if not doc_day:
+            continue
+        own = next((dd for _, dd in text_dates(s.get("text") or "") if _before(dd, doc_day)), None)
+        label = s.get("label") or "Lelet"
+        if own:
+            label += f", a {day_adj(doc_day)} lelet visszautalása"
+        statements.append((own or doc_day, label, s.get("text") or ""))
+
+    # Ismétlés kiszűrése (bejegyzés és állítás együtt): egy elem kimarad, ha a szövege (a) egy korábbi dátumú
+    # elem része és legalább 6 szó — egy korábbi lelet szó szerinti idézete, a későbbi ellátásnál nem új
+    # esemény —, vagy (b) egy azonos dátumú, hosszabb elem része (a "Palpitatios" a "Palpitatios panaszok
+    # miatt" mellett; az anamnézis-bejegyzés az azt teljesen idéző állítás mellett).
+    items = entries + statements
+    keys = [_key(text) for _, _, text in items]
+    kept = []
+    for i, (day, label, text) in enumerate(items):
+        k = keys[i]
+        dup = not k or any(
+            j != i and k in keys[j] and (
+                (_before(items[j][0], day) and len(k.split()) >= 6)
+                or (items[j][0] == day and (len(keys[j]) > len(k) or j < i)))
+            for j in range(len(items)))
+        if not dup:
+            kept.append((i < len(entries), day, label, text))
+
+    # Egy korábbi ellátás bejegyzése gyakran újra elmondja a még korábbi ellátást ("4 héttel ezelőtt … echo …
+    # nsVT"), a modell pedig ezt újra eseményként írta le. Kimarad a bejegyzés mondata, (1) ha egy "ezelőtt"
+    # visszautalással kezdődő szakaszban van (a "jelenleg / aktuálisan / a mai napon" mondatig), vagy (2) ha a
+    # szavai (szótő: első 5 betű, >= 4 betűs szavak; legalább 8) legalább 75%-ban egy korábbi dátumú elemben is
+    # szerepelnek (a mért esetben a valóban új eredmény 0,62, az ismétlés 0,79-0,86).
+    stems = [(day, _stems(text)) for _, day, _, text in kept]
+    pruned = []
+    for is_entry, day, label, text in kept:
+        if is_entry:
+            out, back = [], False
+            for sent in _ENTRY_SENTENCE.split(text):
+                folded = fold(sent)
+                if _NOW.search(folded):
+                    back = False
+                elif _BACKREF.search(folded):
+                    back = True
+                if not back and not _restates(_stems(sent), day, stems):
+                    out.append(sent)
+            text = " ".join(out)
+            if len(text) > ENTRY_CHARS:  # a hosszkorlát a visszautalások elhagyása UTÁN
+                cut = text[:ENTRY_CHARS]
+                text = cut[:cut.rfind(". ") + 1] if ". " in cut else cut.rsplit(" ", 1)[0] + " …"
+        if text.strip():
+            pruned.append((is_entry, day, label, text))
+    # Csak hónap pontosságú visszautalás ("… szív MR-re előjegyezték (2026. május)") az adott hónap utolsó
+    # ismert napjához kerül: a külön "2026. május" fejlécből a modell "május elsején"-t írt.
+    known = sorted({d for _, d, _, _ in kept if d[2]})
+    kept = [(e, next((k for k in reversed(known) if k[:2] == d[:2]), d) if not d[2] else d, lab, t)
+            for e, d, lab, t in pruned]
+
+    order = lambda t: (not t[0], _LABEL_ORDER.get(t[2].split(",")[0], len(_LABEL_ORDER)))  # noqa: E731
+    for _, day, label, text in sorted(kept, key=order):
+        slot(day)["items"].append((label, text))
+    for date, exam, result in key_exams(facts):
+        if day := parse_day(date):
+            slot(day)["items"].insert(0, (f"{exam} — eredmény", result or "eredmény a leletben"))
+    modes = {"SBO": "sürgősségi beszélgetés", "ECHO": "echo-diktálás"}
+    for r in facts.get("recordings") or []:
+        if day := parse_day(r.get("date")):
+            kind = modes.get(r.get("mode"), "hangfelvétel")
+            edited = "orvos szerkesztette" if r.get("edited") else "AI-összefoglaló"
+            slot(day)["items"].append((f"Hangfelvétel ({kind}; {edited})", " ".join((r.get("text") or "").split())))
+    return OrderedDict(sorted(events.items()))
+
+
+def render_timeline(facts: dict) -> list[str]:
+    lines = []
+    if exams := key_exams(facts):
+        lines.append("\nKÖTELEZŐEN EMLÍTENDŐ VIZSGÁLATOK (dátummal és eredménnyel): " + "; ".join(
+            f"{exam} ({day_label(d) if (d := parse_day(date)) else date})" for date, exam, _ in exams))
+    lines.append("\nIDŐRENDI ESEMÉNYEK (a legrégebbitől a legújabbig; minden elem a saját dátumánál):")
+    for day, ev in timeline(facts).items():
+        if not ev["items"]:
+            continue
+        docs = ", ".join(OrderedDict.fromkeys(ev["docs"]))
+        lines.append(f"\n== {day_label(day)} ({num_label(day)})" + (f" — {docs}" if docs else "") + " ==")
+        lines += [f"- [{label}] {text}" for label, text in ev["items"]]
+    return lines
+
+
+def _resolve_year(month: int, facts: dict) -> int | None:
+    """Évszám nélküli hónapnévhez az év: az időszak (és a korábbi ellátások) közül a legkésőbbi, amely nem
+    későbbi az időszak végénél."""
+    end = parse_day(facts.get("periodEnd"))
+    if not end:
+        return None
+    return end[0] if month <= end[1] else end[0] - 1
+
+
+def _sentence_days(sentence: str, facts: dict) -> list[Day]:
+    out = []
+    for _, day in text_dates(sentence):
+        out.append(day)
+    if not out:
+        folded = fold(sentence)
+        for m in _NAMED_DATE.finditer(folded):
+            if not m[1]:
+                month = _MONTHS.index(m[2]) + 1
+                year = _resolve_year(month, facts)
+                if year:
+                    out.append((year, month, int(m[3]) if m[3] else 0))
+    return out
+
+
+_PLANNED = re.compile(r"elojegyez|tervez|jegyezt|beutal|kertek|javasol")
+
+
+def _summary_sentences(summary: str) -> list[str]:
+    # bekezdésenként, és számmal kezdődő mondatnál is ("… kizárására. 2026.07.07-én …")
+    return [sent for p in re.split(r"\n\s*\n", summary)
+            for sent in re.split(r"(?<=[.!?])\s+(?=[A-ZÁÉÍÓÖŐÚÜŰ0-9])", p.replace("\n", " ")) if sent.strip()]
+
+
+def chronology_warnings(summary: str, facts: dict) -> list[str]:
+    """Determinisztikus időrend-ellenőrzés (csak figyelmeztet, a szöveget nem írja át):
+    1. a mondatok első dátuma nem csökkenhet (hónap pontossággal);
+    2. egy kulcsvizsgálatot említő, dátumot tartalmazó mondat dátuma (hónapja) egyezzen a vizsgálat dátumával."""
+    out = []
+    last: Day | None = None
+    for sentence in _summary_sentences(summary):
+        days = _sentence_days(sentence, facts)
+        if not days:
+            continue
+        first = days[0]
+        if last and (first[0], first[1]) < (last[0], last[1]):
+            out.append(f"Az összefoglaló nem szigorúan időrendi: {day_label(last)} után {day_label(first)} "
+                       f"következik — ellenőrizendő")
+            break
+        last = max(last, first) if last else first
+    exams = key_exams(facts)
+    for sentence in _summary_sentences(summary):
+        days = _sentence_days(sentence, facts)
+        if not days:
+            continue
+        if _PLANNED.search(fold(sentence)):
+            continue  # előjegyzés / terv: a vizsgálat dátuma még nem ez
+        words = set(re.findall(r"[a-z0-9]+", fold(sentence)))
+        for exam in OrderedDict.fromkeys(e for _, e, _ in exams):
+            keys = _EXAM_MENTION.get(exam, (fold(exam),))
+            if not any(w == k or w.startswith(k) and len(k) >= 4 for w in words for k in keys):
+                continue
+            exam_months = {(d[0], d[1]) for date, e, _ in exams if e == exam and (d := parse_day(date))}
+            if exam_months and not any((d[0], d[1]) in exam_months for d in days):
+                msg = (f"A(z) {exam} vizsgálat az összefoglalóban {day_label(days[0])} dátummal szerepel, a lelet "
+                       f"szerint {', '.join(day_label((y, m, 0)) for y, m in sorted(exam_months))} — ellenőrizendő")
+                if msg not in out:
+                    out.append(msg)
+    return out
+
+
 def render_facts(facts: dict, include_labs: bool = True) -> str:
     """A tények tömör, ember- és modell-olvasható szövegként (vizsgálatonként időrendben).
     include_labs=False: az összefoglaló bemenete — a felhasználó döntése (2026-10-14) szerint az
@@ -159,9 +479,8 @@ def render_facts(facts: dict, include_labs: bool = True) -> str:
     lines = [f"Időszak: {facts.get('periodStart')} – {facts.get('periodEnd')}"]
     if facts.get("ageYears") is not None:
         lines.append(f"Életkor: {facts['ageYears']} év")
-    if not include_labs and (exams := key_exams(facts)):
-        lines.append("\nKULCSVIZSGÁLATOK (időrendben, az eredmény szó szerint a leletből — mindet említsd):")
-        lines += [f"- {date} {exam}: {result or 'eredmény a leletben'}" for date, exam, result in exams]
+    if not include_labs:
+        lines += render_timeline(facts)
 
     labs = sorted((facts.get("labs") or []) if include_labs else [], key=lambda l: (l["name"].casefold(), l["date"]))
     by_test: "OrderedDict[str, list]" = OrderedDict()
@@ -187,7 +506,8 @@ def render_facts(facts: dict, include_labs: bool = True) -> str:
     if normal:
         lines.append("\nReferenciatartományon BELÜLI vizsgálatok (normál, nem kell kiemelni): " + ", ".join(normal))
 
-    statements = facts.get("statements") or []
+    # az összefoglalónál (include_labs=False) a leletek állításai és a hangfelvételek az idővonalon vannak
+    statements = (facts.get("statements") or []) if include_labs else []
     if statements:
         lines.append("\nLeletekből kinyert adatok:")
         status_hu = {"ACCEPTED": "orvos elfogadta", "MODIFIED": "orvos javította", "PENDING": "jóváhagyásra vár"}
@@ -226,7 +546,7 @@ def render_facts(facts: dict, include_labs: bool = True) -> str:
             counts[kinds.get(d["type"], d["type"])] = counts.get(kinds.get(d["type"], d["type"]), 0) + 1
         lines.append("\nDokumentumok az időszakban: " + ", ".join(f"{n} {k}" for k, n in counts.items()))
 
-    recordings = facts.get("recordings") or []
+    recordings = (facts.get("recordings") or []) if include_labs else []
     if recordings:
         modes = {"SBO": "sürgősségi beszélgetés", "ECHO": "echo-diktálás"}
         lines.append("\nHangfelvételek összefoglalói:")
@@ -465,7 +785,7 @@ def write_summary(facts: dict) -> tuple[str, bool, str]:
     szövege). A Medical history is ezt használja (a felhasználó döntése, 2026-10-23: ott az összefoglaló
     ugyanez, csak a javaslatok nélkül)."""
     summary_facts_text = render_facts(facts, include_labs=False)
-    summary, summary_cut = _stream_text(SYSTEM_SUMMARY, "A beteg tényei:\n\n" + summary_facts_text, 900,
+    summary, summary_cut = _stream_text(SYSTEM_SUMMARY, "A beteg tényei:\n\n" + summary_facts_text, 1500,
                                        loop_start=_sentence_loop_start)
     if not summary:
         raise ValueError("A modell nem adott használható összefoglalót")
@@ -482,6 +802,7 @@ def check_summary(summary: str, facts: dict, summary_facts_text: str) -> tuple[s
                         "tartományon kívüli értéket talált — a mondatot elhagytuk")
     warnings += contradictions(summary, facts)
     warnings += missing_exams(summary, key_exams(facts))
+    warnings += chronology_warnings(summary, facts)
     warnings += dose_mismatches(summary, facts)
     warnings += [f"Ellenőrizetlen szám az összefoglalóban: {n} (nem szerepel a beteg adatai között)"
                  for n in unverified_numbers(summary, summary_facts_text)]
@@ -495,7 +816,16 @@ def summarize(facts: dict) -> dict:
     recs_text, recs_cut = _stream_text(SYSTEM_RECOMMENDATIONS, "A beteg tényei:\n\n" + facts_text, 350)
     recommendations = _parse_recommendations(recs_text)
 
-    summary, repeated = dedupe_sentences(summary)
+    # bekezdésenként (mint a Medical history-ban): a dedupe a bekezdéshatárt nem tartaná meg
+    paragraphs, repeated = [], 0
+    for p in re.split(r"\n\s*\n", summary.strip()):
+        kept, dropped = dedupe_sentences(p)
+        repeated += dropped
+        if kept:
+            paragraphs.append(kept)
+    summary = "\n\n".join(paragraphs)
+    if len(summary) > 4000:  # a Spring korlátja; az utolsó teljes mondatig
+        summary = summary[:4000][:summary[:4000].rfind(". ") + 1] or summary[:4000]
     summary, warnings = check_summary(summary, facts, summary_facts_text)
     if summary_cut or recs_cut or repeated:
         warnings.append("A modell ismétlésbe kezdett vagy elérte a hosszkorlátot — a szöveg az utolsó teljes "

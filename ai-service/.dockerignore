@@ -1,0 +1,12 @@
+# Build-kontextus: ai-service/ (docproc és voice Dockerfile). Modell, venv, betegadat NEM kerül a képbe.
+models/
+eval/
+**/.venv/
+**/ai_env/
+**/__pycache__/
+voice/orvos_profilok/
+**/*.wav
+**/*.npy
+**/*.json
+**/.env
+**/*.log

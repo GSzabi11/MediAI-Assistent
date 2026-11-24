@@ -24,3 +24,6 @@ logs
 !.vscode/extensions.json
 .idea
 .DS_Store
+
+# DB-mentések (tools/db-backup.ps1) — betegadat, SOHA ne kerüljön a gitbe
+db-backups/
