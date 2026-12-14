@@ -3,21 +3,32 @@
 React 19 + TypeScript + Vite, react-router. Nincs UI-könyvtár: a vizuális
 identitás a `src/styles/tokens.css` tokenjeiből jön.
 
-## Indítás
+## Indítás (Windows)
 
 A frontend a Spring Boot backendre épül — demó adat nincs, előbb a backend
-(és a Postgres) fusson:
+(és a Postgres) fusson (ld. a gyökér [README](../README.md)).
 
-```bash
-docker compose up -d            # a repó gyökerében: Postgres
-cd backend && ./mvnw spring-boot:run   # http://localhost:8080
-cd frontend && npm install && npm run dev   # http://localhost:5173
+```powershell
+cd frontend
+npm install        # első alkalommal (Node.js 20+)
+npm run dev        # http://localhost:5173
+npm run build      # típusellenőrzés + éles build → dist\
+npm run lint       # oxlint
 ```
 
 Dev módban a `/api` kéréseket a Vite a `localhost:8080`-ra proxyzza (CORS
 nélkül). Másik backend-példányhoz (pl. teszt-adatbázissal):
-`MEDIAI_PROXY_TARGET=http://localhost:8081 npm run dev`. Éles buildnél az
-alap-URL: `.env.example` → `.env.local`, `VITE_API_BASE`.
+`$env:MEDIAI_PROXY_TARGET="http://localhost:8081"; npm run dev`. A Vite a repó
+gyökerében lévő `.env`-et olvassa (`envDir: '..'`); a böngészőbe csak a `VITE_`
+előtagú változó kerül (`VITE_API_BASE`, alap `/api`).
+
+**Dockerben** (`compose.full.yaml`): a `Dockerfile` Vite-buildet készít, és
+nginx szolgálja ki a :80-on (a hoston :5173); az `nginx.conf` a `/api`-t a
+`backend:8080`-ra továbbítja (25 MB feltöltés, 600 mp időkorlát), az ismeretlen
+utat az `index.html`-re irányítja (SPA).
+
+Betűtípus az npm-ből (`@fontsource/atkinson-hyperlegible-*`), PDF-megjelenítés
+`pdfjs-dist`-tel — futás közben nincs külső letöltés (Google Fonts sem).
 
 **Belépés (`/`, a kezdőoldal):** a többi oldal belépést kér. Itt lehet belépni
 (`POST /api/auth/login`) vagy új orvos/admin profilt létrehozni
@@ -38,7 +49,7 @@ után a nem létező vagy más felhasználóra mutató belépés kiléptet.
 |---|---|
 | `/` | belépés + új profil (orvos / admin) |
 | `/patients` | beteglista, keresés (TAJ vagy név + anyja neve + szül. dátum), új beteg |
-| `/betegek/:id` | betegoldal — fülek: Klinikai státusz (alapértelmezett), Labor-idősor, Átirat, Ellátások, Gyógyszer és allergia; a dokumentumok a bal oldali (összecsukható) forráslistából nyílnak; mellette az állítások és a chat |
+| `/betegek/:id` | betegoldal — fülek: Klinikai státusz (alapértelmezett), Medical history, Labor-idősor, Átirat, Ellátások, Gyógyszer és allergia, Szakirodalom; a dokumentumok a bal oldali (összecsukható) forráslistából nyílnak; jobbra az Állítások és a Klinikai asszisztens (chat) összecsukható paneljei. Betegválasztás után ellátás nyitása vagy csak-olvasó Informálódás mód (`EllatasKontextus.tsx`, [docs/care-context.md](../docs/care-context.md)) |
 | `/profil` | saját adatok, hangprofil (aktív, előzmény, új), saját hozzáférési napló |
 | `/admin` | csak adminnak: felhasználók szerepkör szerint, keresés névre/emailre, kiválasztott felhasználó hangprofilja és naplója |
 
@@ -51,42 +62,46 @@ src/
     types.ts       nézet-típusok — ezt látják a komponensek
     mappers.ts     DTO ↔ nézet leképezés (egyetlen helyen)
     importok.ts    gépi formátumok ellenőrzése (Python átirat, RAG-darabok)
-    index.ts       az api-kliens: mind a 46 végpont
+    index.ts       az api-kliens: minden backend-hívás
     http.ts        fetch-wrapper: X-User-Id fejléc, ProblemDetail-hibák, multipart, blob
     currentUser.ts a belépett felhasználó (id, név, szerepkör)
   patient/
     PatientContext.tsx   az aktív beteg egyetlen igazságforrása + csendes frissítés
+    EllatasKontextus.tsx aktív ellátás VAGY csak-olvasó Informálódás mód (X-Access-Mode fejléc)
   components/
     allitas/       kártya, lista, jóváhagyás (+ előzmény, új döntés), idézet
     DokumentumFul / DocumentViewer / DokumentumReszek   feltöltés, szöveg, kijelölés → idézet, RAG
     AtiratFul / TranscriptView   új felvétel, állapotgép, átirat-import, idézet a megszólalásból
     LabTrend.tsx         diagram + táblázat, szűrés, mérés részletei, panel rögzítése
-    EllatasPanel / GyogyszerAllergiaPanel / BetegNaplo / HangprofilPanel / NaploTabla
+    EllatasPanel / EllatasValaszto / GyogyszerAllergiaPanel / HangprofilPanel / NaploTabla
+    KlinikaiStatusz.tsx  AI-összefoglaló, proaktív javaslatok, fő eltérések
+    ChatPanel.tsx        Klinikai asszisztens (RAG-chat, forrás-hivatkozással)
+    KortortenetFul / EpikrizisPanel / DokSzerkeszto   kórtörténet, epikrízis, közös szerkesztő + DOCX
+    FelvetelElemzes / FelvetelCsoportok   kulcsszavak, összefoglaló, 6 csoport a felvételből
+    GyogyszerInterakcio.tsx   interakció-riasztások, ad hoc ellenőrzés
+    SzakirodalomFul / KeresoFogalmak   szakirodalmi kutatás, szerkeszthető keresőfogalmak
+    PdfNezet.tsx         PDF (pdfjs), a laborsor kiemelése az eredeti leleten
     ErrorBoundary.tsx    renderelési hibánál hibaállapot, nem fehér oldal
   lib/
     useAsync.ts    betöltés (reload) + csendes frissítés (refresh)
     useAkcio.ts    egy művelet (mentés, lezárás) folyamatban/hiba állapota
     kijeles.ts     szövegkijelölés → Unicode code-point tartomány
     format.ts      dátum (helyi idő), szám (magyar), méret
+    hangfelvetel.ts      MediaRecorder (WebM/Opus, 32 kbit/s) — hangprofil és felvétel
+    atiratKiemeles.tsx   kulcsszó-kiemelés (ugyanaz a szótő-szabály, mint a voice/keywords.py)
+    tema.ts              téma: Rendszer / Világos / Sötét (tokens.css)
   pages/
     AuthPage, PatientListPage, PatientPage, ProfilePage, AdminPage
 ```
 
-## Bekötött végpontok (mind a 46)
+## API-kliens
 
-| Terület | Végpontok → felület |
-|---|---|
-| Belépés, felhasználó | `POST /auth/login`, `POST /users` (belépés/új profil) · `GET /users/{id}` (munkamenet-ellenőrzés, nevek) · `GET /users?role=`, `POST /users/search` (admin) |
-| Hangprofil | `GET /voice-profiles/{u}/active`, `…/history`, `POST /voice-profiles` (profil, admin) |
-| Beteg | `GET /patients`, `POST /patients/search`, `POST /patients`, `GET /patients/{id}` |
-| Ellátás | `GET /medical-cares?patientId=`, `GET /medical-cares/{id}`, `POST /medical-cares`, `POST …/{id}/close` |
-| Felvétel, átirat | `GET /recordings?patientId=`, `GET /recordings/{id}`, `POST /recordings`, `PATCH …/{id}/status`, `GET`/`POST /recordings/{id}/utterances` |
-| Dokumentum | `GET /documents?patientId=`, `GET /documents/{id}`, `POST /documents` (multipart; PDF típus nélkül → háttérben AI-feldolgozás, a lista 5 mp-enként frissül, amíg tart), `GET …/file`, `GET`/`PUT …/text`, `GET`/`POST …/chunks` |
-| Állítás | `GET /statements?patientId=`, `GET /statements/{id}`, `POST /statements` (kijelölt idézet), `GET`/`POST …/{id}/approvals` |
-| Labor | `GET /lab-results?patientId=` (`&name=`), `GET /lab-results/{id}`, `POST /lab-results` |
-| Gyógyszer, allergia | `GET /medications?patientId=&activeOnly=`, `GET /medications/{id}`, `POST /medications`, `POST …/{id}/discontinue` · `GET /allergies?patientId=`, `GET /allergies/{id}`, `POST /allergies` |
-| Napló | `GET /access-logs?userId=` (profil, admin) · a `?patientId=` változat nincs bekötve (a betegoldal Napló füle törölve) |
-| Klinikai asszisztens | nincs végpont — a panel ezt jelzi |
+Minden backend-hívás az `src/api/index.ts`-ben van (a `dto.ts` a backend
+`*Request`/`*Response` recordjainak pontos tükre, a `mappers.ts` az egyetlen
+DTO ↔ nézet leképezés). A végpontok áttekintése: `MediAI API-térkép.html`
+a repó gyökerében és a [backend README](../backend/README.md). A hosszú AI-feladatok
+(PDF-feldolgozás, összefoglaló, kórtörténet, epikrízis, felvétel, kutatás) 202-t
+adnak, a felület állapot-lekérdezéssel (polling) frissít.
 
 **Gépi formátumok** (a felületről importálhatók, a kliens előbb ellenőrzi):
 átirat — a Python `beszed_pipeline.py` kimenete (`chat`: `orvos/beteg/egyéb`
@@ -121,8 +136,9 @@ RAG-darabok — `{ embeddingModel, chunks: [{ charStart, charEnd, embedding[1024
 
 ## Nyitott kérdések
 
-1. **Chat** — nincs végpont. A „Mentés állításként” gomb letiltva, amíg el
-   nem dől, lehet-e chatválaszból `modell`-állítás.
+1. **Chat** — a Klinikai asszisztens működik (`/api/chat-messages`), de a
+   beszélgetés nem tárolódik (V25), és chatválaszból nem lesz állítás
+   ([docs/clinical-chat.md](../docs/clinical-chat.md)).
 2. **Hitelesítés** — a belépés ellenőrzi a jelszót, de a backend nem ad
    munkamenetet: az `X-User-Id` bárki által beírható, és az admin-jogosultságot
    csak a felület tartja be. Admin profilt is bárki létrehozhat.
